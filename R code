@@ -1,0 +1,921 @@
+
+# install.packages(c("tidyverse","glmnet","jsonlite","rpart","cluster","MASS","patchwork"))
+suppressPackageStartupMessages({
+  library(tidyverse); library(glmnet); library(jsonlite); library(rpart); library(cluster)
+})
+OUT <- "out"; dir.create(OUT, showWarnings = FALSE)
+NAMES <- c(mat = "Mathematics", por = "Portuguese")
+
+URLS <- c(
+  mat = "https://drive.google.com/uc?export=download&id=1C1z8y3yFZBoQK6w2G3IrCmiJaRtUizS1",
+  por = "https://drive.google.com/uc?export=download&id=1o8riP4l0mRMXbTkTYCu2gFzuAAncUZ-W")
+.cache <- new.env()
+load_data <- function(s) {
+  if (is.null(.cache[[s]]))
+    .cache[[s]] <- as.data.frame(read_delim(URLS[[s]], delim = ";", show_col_types = FALSE))
+  .cache[[s]]
+}
+
+ORDER <- c("school","sex","age","address","famsize","Pstatus","Medu","Fedu","Mjob","Fjob","reason",
+           "guardian","traveltime","studytime","failures","schoolsup","famsup","paid","activities",
+           "nursery","higher","internet","romantic","famrel","freetime","goout","Dalc","Walc",
+           "health","absences")
+YN  <- c("schoolsup","famsup","paid","activities","nursery","higher","internet","romantic")
+NOM <- c(Mjob = "at_home", Fjob = "at_home", reason = "course", guardian = "father")  # reference levels
+GROUPS <- list(
+  "Socio-demographic"  = c("school","sex","age","address","traveltime","internet","reason"),
+  "Family"             = c("famsize","Pstatus","Medu","Fedu","Mjob","Fjob","guardian","famrel","famsup"),
+  "Behavioural/school" = c("studytime","failures","schoolsup","paid","activities","nursery","higher",
+                           "romantic","freetime","goout","Dalc","Walc","health","absences"))
+
+sd0 <- function(x) sqrt(mean((x - mean(x))^2))      # population SD (numpy default)
+col_sd0 <- function(X) apply(X, 2, sd0)
+kfold <- function(n, K, seed) { set.seed(seed); sample(rep_len(seq_len(K), n)) }
+
+# ---------- design matrix (dummy coding, no intercept) ----------
+design <- function(d, extra = character(), drop = character()) {
+  X <- list(); terms <- list()
+  add <- function(t, name, v) { X[[name]] <<- as.numeric(v); terms[[t]] <<- c(terms[[t]], name) }
+  for (v in ORDER) {
+    if (v %in% drop) next
+    if      (v == "school")  add(v, "school_MS",     d$school == "MS")
+    else if (v == "sex")     add(v, "sex_M",         d$sex == "M")
+    else if (v == "address") add(v, "address_Rural", d$address == "R")
+    else if (v == "famsize") add(v, "famsize_GT3",   d$famsize == "GT3")
+    else if (v == "Pstatus") add(v, "Pstatus_Apart", d$Pstatus == "A")
+    else if (v %in% YN)      add(v, v, d[[v]] == "yes")
+    else if (v %in% names(NOM)) {
+      for (lv in sort(unique(d[[v]]), method = "radix"))
+        if (lv != NOM[[v]]) add(v, paste0(v, "_", lv), d[[v]] == lv)
+    } else add(v, v, d[[v]])
+  }
+  for (g in extra) add(g, g, d[[g]])
+  list(X = as.matrix(as.data.frame(X, check.names = FALSE)), terms = terms)
+}
+term_idx <- function(X, terms) lapply(terms, function(cs) match(cs, colnames(X)))
+
+# ---------- OLS ----------
+ols_fit <- function(X, y) {
+  X1 <- cbind(1, as.matrix(X)); n <- nrow(X1); p <- ncol(X1)
+  XtXi <- MASS::ginv(crossprod(X1))
+  b <- as.vector(XtXi %*% crossprod(X1, y))
+  r <- as.vector(y - X1 %*% b); rss <- sum(r^2)
+  s2 <- rss / (n - p); cov <- XtXi * s2; se <- sqrt(diag(cov)); t <- b / se
+  pv <- 2 * pt(abs(t), n - p, lower.tail = FALSE)
+  sst <- sum((y - mean(y))^2)
+  list(b = b, se = se, t = t, p = pv, rss = rss, r2 = 1 - rss / sst,
+       adj_r2 = 1 - (rss / (n - p)) / (sst / (n - 1)), n = n, k = p, s2 = s2, cov = cov)
+}
+rss_of <- function(X1, y) sum(lm.fit(X1, y)$residuals^2)
+
+# bidirectional stepwise at term level; pen = 2 (AIC) or log(n) (BIC)
+stepwise <- function(X, y, tidx, pen) {
+  n <- length(y); nm <- names(tidx)
+  score <- function(S) {
+    idx <- unlist(tidx[S])
+    X1 <- if (length(idx)) cbind(1, X[, idx, drop = FALSE]) else matrix(1, n, 1)
+    n * log(rss_of(X1, y) / n) + pen * ncol(X1)
+  }
+  cur <- nm; best <- score(cur)
+  repeat {
+    cands <- c(lapply(cur, function(t) setdiff(cur, t)),
+               lapply(setdiff(nm, cur), function(t) c(cur, t)))
+    if (!length(cands)) break
+    sc <- vapply(cands, score, numeric(1)); i <- which.min(sc)
+    if (sc[i] < best - 1e-9) { best <- sc[i]; cur <- cands[[i]] } else break
+  }
+  list(terms = cur, idx = sort(unlist(tidx[cur])))
+}
+
+# ---------- penalised regression (glmnet) ----------
+# method: ridge | lasso_min | lasso_1se | enet_min | enet_1se
+pen_fit <- function(Xtr, ytr, method, seed = 0, inner = 10, ratios = c(.1, .3, .5, .7, .9)) {
+  mu <- colMeans(Xtr); sdv <- col_sd0(Xtr); sdv[sdv == 0] <- 1
+  Z <- sweep(sweep(Xtr, 2, mu), 2, sdv, "/")
+  ym <- mean(ytr); yc <- ytr - ym
+  foldid <- kfold(nrow(Z), inner, seed)
+  alphas <- if (method == "ridge") 0 else if (startsWith(method, "lasso")) 1 else ratios
+  cvs <- lapply(alphas, function(a)
+    cv.glmnet(Z, yc, alpha = a, foldid = foldid, standardize = FALSE, intercept = FALSE))
+  i <- which.min(sapply(cvs, function(f) min(f$cvm)))
+  f <- cvs[[i]]
+  lam <- if (endsWith(method, "1se")) f$lambda.1se else f$lambda.min
+  coef <- as.numeric(coef(f$glmnet.fit, s = lam))[-1]
+  b <- coef / sdv
+  list(b0 = ym - sum(mu * b), b = b,
+       info = list(lambda = lam, l1_ratio = alphas[i], std_coef = coef))
+}
+
+fit_method <- function(Xtr, ytr, method, tidx, seed = 0, inner = 10, ratios = c(.1, .3, .5, .7, .9)) {
+  if (method == "ols") {
+    f <- ols_fit(Xtr, ytr); return(list(b0 = f$b[1], b = f$b[-1], info = list()))
+  }
+  if (method %in% c("step_aic", "step_bic")) {
+    pen <- if (method == "step_aic") 2 else log(length(ytr))
+    st <- stepwise(Xtr, ytr, tidx, pen)
+    f <- ols_fit(Xtr[, st$idx, drop = FALSE], ytr)
+    b <- numeric(ncol(Xtr)); b[st$idx] <- f$b[-1]
+    return(list(b0 = f$b[1], b = b, info = list(terms = sort(st$terms))))
+  }
+  pen_fit(Xtr, ytr, method, seed = seed, inner = inner, ratios = ratios)
+}
+
+cv_eval <- function(X, y, methods, tidx, R = 3, K = 10, seed = 0, inner = 5) {
+  n <- length(y)
+  P <- setNames(lapply(methods, function(m) matrix(0, R, n)), methods)
+  for (r in seq_len(R)) {
+    fid <- kfold(n, K, seed + r - 1)
+    for (k in seq_len(K)) {
+      tr <- which(fid != k); te <- which(fid == k)
+      for (m in methods) {
+        fm <- fit_method(X[tr, , drop = FALSE], y[tr], m, tidx, seed + r - 1, inner)
+        P[[m]][r, te] <- fm$b0 + X[te, , drop = FALSE] %*% fm$b
+      }
+    }
+  }
+  sst <- sum((y - mean(y))^2)
+  map_dfr(methods, function(m) {
+    rm <- sapply(seq_len(R), function(r) sqrt(mean((y - P[[m]][r, ])^2)))
+    r2 <- sapply(seq_len(R), function(r) 1 - sum((y - P[[m]][r, ])^2) / sst)
+    tibble(method = m, rmse = mean(rm), rmse_sd = sd0(rm), r2_cv = mean(r2))
+  })
+}
+# q1.R  (G3 factors, previous grades, penalised models, nested CV, Shapley R2)
+
+METHODS <- c("ols","step_aic","step_bic","ridge","lasso_min","lasso_1se","enet_min","enet_1se")
+summary_all <- list()
+
+for (s in c("mat", "por")) {
+  d <- load_data(s); y <- as.numeric(d$G3); n <- length(y)
+  S <- list(n = n)
+  S$corr_G1_G2_G3 <- round(cor(d[, c("G1","G2","G3")]), 3)
+  S$G3_zero <- sum(d$G3 == 0)
+  S$G3_zero_and_G2_zero <- sum(d$G3 == 0 & d$G2 == 0)
+  S$G3_zero_and_G2_pos  <- sum(d$G3 == 0 & d$G2 > 0)
+  
+  for (tag in c("ng", "wg")) {
+    extra <- if (tag == "ng") character() else c("G1", "G2")
+    dm <- design(d, extra); X <- dm$X; tidx <- term_idx(X, dm$terms)
+    cols <- colnames(X); sdv <- col_sd0(X)
+    f <- ols_fit(X, y)
+    tab <- tibble(var = cols, b = f$b[-1], se = f$se[-1], t = f$t[-1], p = f$p[-1], std_b = f$b[-1] * sdv)
+    write_csv(tab, file.path(OUT, sprintf("q1_ols_%s_%s.csv", s, tag)))
+    S[[paste0("ols_", tag)]] <- list(r2 = f$r2, adj_r2 = f$adj_r2, rse = sqrt(f$s2), k = f$k)
+    
+    # term-level F test (drop each term)
+    tf <- map_dfr(names(tidx), function(t) {
+      idx <- tidx[[t]]; keep <- setdiff(seq_len(ncol(X)), idx)
+      r0 <- rss_of(cbind(1, X[, keep, drop = FALSE]), y); q <- length(idx)
+      Fv <- ((r0 - f$rss) / q) / (f$rss / (n - f$k))
+      tibble(term = t, df = q, dRSS = r0 - f$rss, F = Fv,
+             p = pf(Fv, q, n - f$k, lower.tail = FALSE), partial_r2 = (r0 - f$rss) / r0)
+    }) %>% arrange(p)
+    write_csv(tf, file.path(OUT, sprintf("q1_termF_%s_%s.csv", s, tag)))
+    
+    # full-data fits of all methods
+    coefs <- list(); sel <- list()
+    for (m in METHODS) {
+      fm <- fit_method(X, y, m, tidx, seed = 1, inner = 10)
+      coefs[[m]] <- fm$b * sdv
+      info <- fm$info[setdiff(names(fm$info), "std_coef")]
+      sel[[m]] <- c(list(nonzero = sum(abs(fm$b) > 1e-10)), info)
+    }
+    cd <- as.data.frame(coefs, check.names = FALSE); rownames(cd) <- cols
+    write.csv(cd, file.path(OUT, sprintf("q1_coefs_%s_%s.csv", s, tag)))
+    write_json(sel, file.path(OUT, sprintf("q1_sel_%s_%s.json", s, tag)), auto_unbox = TRUE, pretty = TRUE)
+    S[[paste0("sel_", tag)]] <- sel
+  }
+  
+  # ---- predictive comparison of methods (CV) ----
+  dn <- design(d); dw <- design(d, extra = c("G1", "G2"))
+  ev1 <- cv_eval(dn$X, y, METHODS, term_idx(dn$X, dn$terms), R = 3, seed = 10) %>% mutate(set = "non-grade")
+  ev2 <- cv_eval(dw$X, y, METHODS, term_idx(dw$X, dw$terms), R = 3, seed = 20) %>% mutate(set = "non-grade+G1+G2")
+  write_csv(bind_rows(ev1, ev2), file.path(OUT, sprintf("q1_cv_methods_%s.csv", s)))
+  
+  # ---- incremental contribution of previous grades ----
+  sets <- c("Null (mean)", "G1 only", "G2 only", "G1+G2", "Non-grade",
+            "Non-grade + G1", "Non-grade + G2", "Non-grade + G1 + G2")
+  rows <- map_dfr(sets, function(nm) {
+    if (nm == "Null (mean)") return(tibble(set = nm, p = 0, r2_in = 0, r2_cv = 0, rmse = sd0(y)))
+    if (nm %in% c("G1 only", "G2 only", "G1+G2")) {
+      cl <- switch(nm, "G1 only" = "G1", "G2 only" = "G2", "G1+G2" = c("G1", "G2"))
+      Xv <- as.matrix(d[, cl, drop = FALSE]); ti <- setNames(as.list(seq_along(cl)), cl); meth <- "ols"
+    } else {
+      ex <- switch(nm, "Non-grade" = character(), "Non-grade + G1" = "G1",
+                   "Non-grade + G2" = "G2", "Non-grade + G1 + G2" = c("G1", "G2"))
+      dd <- design(d, extra = ex); Xv <- dd$X; ti <- term_idx(Xv, dd$terms); meth <- "enet_min"
+    }
+    f <- ols_fit(Xv, y); ev <- cv_eval(Xv, y, meth, ti, R = 3, seed = 30)
+    tibble(set = nm, p = ncol(Xv), r2_in = f$r2, adj_r2_in = f$adj_r2, r2_cv = ev$r2_cv[1], rmse = ev$rmse[1])
+  })
+  write_csv(rows, file.path(OUT, sprintf("q1_increment_%s.csv", s)))
+  
+  # ---- Shapley (LMG-type) decomposition of R2 across 5 blocks ----
+  dd <- design(d, extra = c("G1", "G2")); X <- dd$X
+  blocks <- lapply(GROUPS, function(ts) unlist(dd$terms[ts]))
+  blocks$G1 <- "G1"; blocks$G2 <- "G2"
+  bn <- names(blocks); m_ <- length(bn); sst <- sum((y - mean(y))^2)
+  key <- function(v) paste0("S:", paste(sort(v), collapse = "|"))   # prefix: "" is not a valid list name
+  r2 <- list()
+  for (k in 0:m_) {
+    if (k == 0) { r2[[key(character())]] <- 0; next }
+    for (sub in combn(bn, k, simplify = FALSE)) {
+      cl <- unlist(blocks[sub])
+      r2[[key(sub)]] <- 1 - rss_of(cbind(1, X[, cl, drop = FALSE]), y) / sst
+    }
+  }
+  sh <- sapply(bn, function(g) {
+    others <- setdiff(bn, g); v <- 0
+    for (k in 0:length(others)) {
+      subs <- if (k == 0) list(character()) else combn(others, k, simplify = FALSE)
+      for (sub in subs) {
+        w <- factorial(k) * factorial(m_ - k - 1) / factorial(m_)
+        v <- v + w * (r2[[key(c(sub, g))]] - r2[[key(sub)]])
+      }
+    }
+    v
+  })
+  sh_df <- tibble(block = bn, shapley_r2 = unname(sh), n_cols = lengths(blocks)) %>%
+    mutate(share = shapley_r2 / sum(shapley_r2),
+           alone_r2 = sapply(bn, function(g) r2[[key(g)]]),
+           added_last = sapply(bn, function(g) r2[[key(bn)]] - r2[[key(setdiff(bn, g))]]))
+  write_csv(sh_df, file.path(OUT, sprintf("q1_shapley_%s.csv", s)))
+  S$full_r2 <- r2[[key(bn)]]
+  
+  # ---- sensitivity: exclude dropouts (G3 == 0) ----
+  keep <- d$G3 > 0
+  dk <- design(d[keep, ]); Xk <- dk$X; yk <- y[keep]
+  fk <- ols_fit(Xk, yk)
+  write_csv(tibble(var = colnames(Xk), b = fk$b[-1], p = fk$p[-1], std_b = fk$b[-1] * col_sd0(Xk)),
+            file.path(OUT, sprintf("q1_ols_%s_ng_nozero.csv", s)))
+  fe <- fit_method(Xk, yk, "enet_1se", term_idx(Xk, dk$terms), seed = 1)
+  write_csv(tibble(var = colnames(Xk), enet_1se = fe$b * col_sd0(Xk)),
+            file.path(OUT, sprintf("q1_enet1se_%s_ng_nozero.csv", s)))
+  S$nozero <- list(n = sum(keep), r2 = fk$r2, adj_r2 = fk$adj_r2)
+  summary_all[[s]] <- S
+  message(s, " done")
+}
+write_json(summary_all, file.path(OUT, "q1_summary.json"), auto_unbox = TRUE, pretty = TRUE, digits = NA)
+message("Q1 DONE")
+# lift.R - (Local Lift Dependence Scale)
+set.seed(2026)
+BANDS <- c("Fail (<10)", "Mid (10-13)", "High (>=14)")
+band <- function(g) ifelse(g < 10, 1L, ifelse(g < 14, 2L, 3L))
+
+discretise <- function(d) {
+  L <- list()
+  for (v in ORDER) {
+    x <- d[[v]]
+    L[[v]] <- if (v == "age") ifelse(x >= 18, "18+", as.character(x))
+    else if (v == "absences") as.character(cut(x, c(-1, 0, 2, 5, 10, 1000), labels = c("0","1-2","3-5","6-10",">10")))
+    else as.character(x)
+  }
+  as.data.frame(L, check.names = FALSE, stringsAsFactors = FALSE)
+}
+
+# normalised mutual information  eta = I(X;Y) / H(Y); xc, yc are 1-based integer codes
+eta_from_codes <- function(xc, yc, ny) {
+  nx <- max(xc)
+  N <- matrix(tabulate((xc - 1) * ny + yc, nbins = nx * ny), nx, ny, byrow = TRUE)
+  f <- N / sum(N); g <- rowSums(f); h <- colSums(f); E <- outer(g, h)
+  mi <- sum(f[f > 0] * log(f[f > 0] / E[f > 0]))
+  Hy <- -sum(h[h > 0] * log(h[h > 0]))
+  mi / Hy
+}
+codes <- function(cols) {
+  key <- do.call(paste, c(unname(as.list(cols)), sep = "\r")); match(key, unique(key))
+}
+eta_perm <- function(xc, yc, ny, B = 500) {
+  e <- eta_from_codes(xc, yc, ny)
+  null <- replicate(B, eta_from_codes(xc, sample(yc), ny))
+  c(eta = e, null_mean = mean(null), p = (1 + sum(null >= e)) / (B + 1))
+}
+
+# pointwise lift L(x,y) = P(y|x)/P(y) and local eta for each single value
+local_tables <- function(xs, yc, ny, name) {
+  h <- tabulate(yc, ny) / length(yc)
+  lv <- unique(xs); lv <- lv[order(nchar(lv), lv)]
+  map_dfr(lv, function(l) {
+    m <- xs == l; n <- sum(m); f <- tabulate(yc[m], ny) / n
+    kl <- sum(f[f > 0] * log(f[f > 0] / h[f > 0])); ce <- -sum(f * log(h))
+    out <- tibble(feature = name, value = l, n = n)
+    for (i in seq_len(ny)) out[[paste0("P(", BANDS[i], ")")]] <- f[i]
+    for (i in seq_len(ny)) out[[paste0("L(", BANDS[i], ")")]] <- f[i] / h[i]
+    out$eta_local <- kl / ce
+    out
+  })
+}
+
+# best window W (subset of values) by lift of the target class
+window_search <- function(xs, yc, ny, name, target = 1, minn = 30, maxfrac = 0.7) {
+  vals <- unique(xs); h <- mean(yc == target); hh <- tabulate(yc, ny) / length(yc)
+  res <- list()
+  for (k in seq_len(length(vals) - 1)) {
+    for (W in combn(vals, k, simplify = FALSE)) {
+      m <- xs %in% W; n <- sum(m)
+      if (n < minn || n > maxfrac * length(yc)) next
+      L <- mean(yc[m] == target) / h
+      f <- tabulate(yc[m], ny) / n
+      kl <- sum(f[f > 0] * log(f[f > 0] / hh[f > 0])); ce <- -sum(f * log(hh))
+      res[[length(res) + 1]] <- tibble(feature = name, window = paste0("{", paste(sort(W), collapse = ", "), "}"),
+                                       n = n, lift = L, eta_window = kl / ce)
+    }
+  }
+  bind_rows(res)
+}
+
+all_rank <- list(); all_local <- list(); all_win <- list(); all_greedy <- list()
+for (s in c("mat", "por")) {
+  d <- load_data(s); D <- discretise(d); yc <- band(d$G3); ny <- 3
+  message(s, " marginal bands: ", paste(round(tabulate(yc, ny) / length(yc), 3), collapse = " "))
+  DG <- D
+  DG$G1 <- BANDS[band(d$G1)]; DG$G2 <- BANDS[band(d$G2)]
+  
+  rk <- map_dfr(colnames(DG), function(v) {
+    xc <- match(DG[[v]], unique(DG[[v]]))
+    e <- eta_perm(xc, yc, ny)
+    tibble(subject = s, feature = v, levels = max(xc), eta = e[["eta"]], null_mean = e[["null_mean"]],
+           eta_adj = e[["eta"]] - e[["null_mean"]], p = e[["p"]], is_grade = v %in% c("G1", "G2"))
+  }) %>% arrange(desc(eta_adj))
+  all_rank[[s]] <- rk
+  top <- head(rk$feature[!rk$is_grade & rk$p < 0.05], 8)
+  message(s, " top non-grade features: ", paste(top, collapse = ", "))
+  for (v in top) {
+    all_local[[length(all_local) + 1]] <- local_tables(DG[[v]], yc, ny, v) %>% mutate(subject = s, .before = 1)
+    for (tg in c(1, 3))
+      all_win[[length(all_win) + 1]] <- window_search(DG[[v]], yc, ny, v, target = tg) %>%
+        mutate(subject = s, target = BANDS[tg], .before = 1)
+  }
+  for (v in c("G1", "G2"))
+    all_local[[length(all_local) + 1]] <- local_tables(DG[[v]], yc, ny, v) %>% mutate(subject = s, .before = 1)
+  
+  # greedy forward subset selection on bias-adjusted eta (non-grade features)
+  chosen <- character(); cur_adj <- 0
+  for (step in 1:3) {
+    best <- NULL
+    for (v in setdiff(colnames(D), chosen)) {
+      xc <- codes(D[, c(chosen, v), drop = FALSE])
+      e <- eta_perm(xc, yc, ny, B = 100); adj <- e[["eta"]] - e[["null_mean"]]
+      if (is.null(best) || adj > best$adj)
+        best <- list(v = v, adj = adj, eta = e[["eta"]], null = e[["null_mean"]], cells = max(xc))
+    }
+    if (best$adj <= cur_adj + 0.002) break
+    chosen <- c(chosen, best$v); cur_adj <- best$adj
+    all_greedy[[length(all_greedy) + 1]] <- tibble(subject = s, step = step, added = best$v,
+                                                   set = paste(chosen, collapse = " + "), eta = best$eta, null = best$null, eta_adj = best$adj, cells = best$cells)
+    message(s, " greedy: ", paste(chosen, collapse = ", "), " ", round(cur_adj, 3))
+  }
+}
+write_csv(bind_rows(all_rank),   file.path(OUT, "lift_rank.csv"))
+write_csv(bind_rows(all_local),  file.path(OUT, "lift_local.csv"))
+write_csv(bind_rows(all_win),    file.path(OUT, "lift_windows.csv"))
+write_csv(bind_rows(all_greedy), file.path(OUT, "lift_greedy.csv"))
+message("LIFT DONE")
+# q2.R -(absences: Poisson / penalised models, WRTI reweighting wrapper)
+THR <- 10
+summary_all <- list()
+
+pois_dev <- function(y, mu) { mu <- pmax(mu, 1e-6); mean(2 * (ifelse(y > 0, y * log(y / mu), 0) - (y - mu))) }
+auc_fun <- function(y, s) {
+  r <- rank(s); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+# ---------- Poisson ridge (alpha grid as in sklearn: lambda in glmnet == alpha in sklearn) ----------
+poisson_fit <- function(Xtr, ytr, seed = 0) {
+  mu <- colMeans(Xtr); sdv <- col_sd0(Xtr); sdv[sdv == 0] <- 1
+  Z <- sweep(sweep(Xtr, 2, mu), 2, sdv, "/")
+  cvf <- cv.glmnet(Z, ytr, family = "poisson", alpha = 0, lambda = c(10, 3, 1, 0.3, 0.03, 0.003),
+                   foldid = kfold(nrow(Z), 5, seed), standardize = FALSE)
+  list(cv = cvf, mu = mu, sd = sdv, alpha = cvf$lambda.min,
+       predict = function(Xn) as.numeric(predict(cvf, newx = sweep(sweep(Xn, 2, mu), 2, sdv, "/"),
+                                                 s = "lambda.min", type = "response")),
+       coef = as.numeric(coef(cvf, s = "lambda.min"))[-1])
+}
+
+reg_cv <- function(X, y, tidx, R = 3, K = 10, seed = 0) {
+  n <- length(y); nm <- c("null", "ols_log1p", "lasso_1se_log1p", "enet_min_log1p", "poisson_L2")
+  P <- setNames(lapply(nm, function(m) matrix(0, R, n)), nm); ly <- log1p(y)
+  for (r in seq_len(R)) {
+    fid <- kfold(n, K, seed + r - 1)
+    for (k in seq_len(K)) {
+      tr <- which(fid != k); te <- which(fid == k)
+      P$null[r, te] <- mean(y[tr])
+      for (pr in list(c("ols_log1p", "ols"), c("lasso_1se_log1p", "lasso_1se"), c("enet_min_log1p", "enet_min"))) {
+        fm <- fit_method(X[tr, ], ly[tr], pr[2], tidx, seed + r - 1, inner = 5)
+        P[[pr[1]]][r, te] <- pmax(expm1(fm$b0 + X[te, , drop = FALSE] %*% fm$b), 0)
+      }
+      pf <- poisson_fit(X[tr, ], y[tr], seed + r - 1)
+      P$poisson_L2[r, te] <- pf$predict(X[te, , drop = FALSE])
+    }
+  }
+  sst <- sum((y - mean(y))^2)
+  map_dfr(nm, function(m) {
+    dn <- mean(sapply(1:R, function(r) pois_dev(y, P$null[r, ])))
+    dm <- mean(sapply(1:R, function(r) pois_dev(y, P[[m]][r, ])))
+    tibble(model = m,
+           MAE = mean(sapply(1:R, function(r) mean(abs(y - P[[m]][r, ])))),
+           RMSE = mean(sapply(1:R, function(r) sqrt(mean((y - P[[m]][r, ])^2)))),
+           R2_cv = mean(sapply(1:R, function(r) 1 - sum((y - P[[m]][r, ])^2) / sst)),
+           dev_explained = 1 - dm / dn,
+           spearman = if (m == "null") 0 else mean(sapply(1:R, function(r) cor(y, P[[m]][r, ], method = "spearman"))))
+  })
+}
+
+# ---------- cost-weighted classifiers ----------
+# returns list(score = function(Znew) P(y=1), coef = logit coefficients per SD or NULL)
+fit_clf <- function(kind, Ztr, ytr, w) {
+  wts <- ifelse(ytr == 1, w, 1)
+  if (kind == "logit") {
+    lam <- 1 / (0.3 * sum(wts))                 # sklearn C = 0.3  ->  glmnet lambda = 1/(C * sum(weights))
+    fit <- glmnet(Ztr, ytr, family = "binomial", alpha = 0, lambda = c(lam * 2, lam), weights = wts, standardize = FALSE)
+    list(score = function(Zn) as.numeric(predict(fit, newx = Zn, s = lam, type = "response")),
+         coef = as.numeric(coef(fit, s = lam))[-1])
+  } else {
+    df <- data.frame(y = factor(ytr, levels = 0:1), Ztr)
+    fit <- rpart(y ~ ., data = df, weights = wts, method = "class", parms = list(split = "information"),
+                 control = rpart.control(maxdepth = 4, minbucket = 8, minsplit = 16, cp = 0, xval = 0))
+    list(score = function(Zn) predict(fit, newdata = data.frame(Zn), type = "prob")[, "1"], coef = NULL)
+  }
+}
+stdz <- function(Xtr, Xte = NULL) {
+  mu <- colMeans(Xtr); sdv <- col_sd0(Xtr); sdv[sdv == 0] <- 1
+  list(tr = sweep(sweep(Xtr, 2, mu), 2, sdv, "/"),
+       te = if (!is.null(Xte)) sweep(sweep(Xte, 2, mu), 2, sdv, "/"))
+}
+rates <- function(y, p) c(tp = sum(y == 1 & p == 1) / max(sum(y == 1), 1),
+                          tn = sum(y == 0 & p == 0) / max(sum(y == 0), 1))
+strat_folds <- function(y, K, seed) {
+  set.seed(seed); id <- integer(length(y))
+  for (cl in unique(y)) { ix <- which(y == cl); id[ix] <- sample(rep_len(seq_len(K), length(ix))) }
+  id
+}
+
+# WRTI wrapper (Karagiannopoulos et al.): scan cost s in [ratio-1, ratio+1] step .1, maximise TPR_min * TPR_maj
+wrti_select <- function(Z, y, kind, ratio, K = 10, seed = 0, return_curve = FALSE) {
+  grid <- round(seq(max(0.1, ratio - 1), ratio + 1 + 1e-9, by = 0.1), 2)
+  fid <- strat_folds(y, K, seed)
+  curve <- t(sapply(grid, function(w) {
+    pr <- integer(length(y))
+    for (k in 1:K) {
+      tr <- which(fid != k); te <- which(fid == k); zz <- stdz(Z[tr, ], Z[te, ])
+      pr[te] <- as.integer(fit_clf(kind, zz$tr, y[tr], w)$score(zz$te) > 0.5)
+    }
+    r <- rates(y, pr); c(w, r[["tp"]], r[["tn"]], r[["tp"]] * r[["tn"]])
+  }))
+  best <- curve[which.max(curve[, 4]), ]
+  if (return_curve) list(w = best[1], curve = curve) else best[1]
+}
+
+clf_eval <- function(Z, y, kind, R = 3, K = 5, seed = 0) {
+  ratio <- sum(y == 0) / sum(y == 1); out <- list(); chosen <- c()
+  for (r in 1:R) {
+    fid <- strat_folds(y, K, seed + r - 1)
+    for (k in 1:K) {
+      tr <- which(fid != k); te <- which(fid == k)
+      w_wrti <- wrti_select(Z[tr, ], y[tr], kind, ratio, K = 10, seed = seed + r - 1)
+      chosen <- c(chosen, w_wrti); zz <- stdz(Z[tr, ], Z[te, ])
+      for (nm in c("base", "inverse_prior", "WRTI")) {
+        w <- switch(nm, base = 1, inverse_prior = ratio, WRTI = w_wrti)
+        sc <- fit_clf(kind, zz$tr, y[tr], w)$score(zz$te)
+        rt <- rates(y[te], as.integer(sc > 0.5))
+        out[[nm]] <- rbind(out[[nm]], c(rt[["tp"]], rt[["tn"]], sqrt(rt[["tp"]] * rt[["tn"]]),
+                                        mean(rt), auc_fun(y[te], sc)))
+      }
+    }
+  }
+  res <- map_dfr(names(out), function(k) { v <- out[[k]]
+  tibble(kind = kind, strategy = k, sens_minority = mean(v[, 1]), spec_majority = mean(v[, 2]),
+         gmean = mean(v[, 3]), bal_acc = mean(v[, 4]), auc = mean(v[, 5]), gmean_sd = sd0(v[, 3])) })
+  list(tab = res, w_mean = mean(chosen), ratio = ratio)
+}
+
+regs <- list(); clfs <- list(); desc <- list(); coefs <- list(); curves <- list()
+for (s in c("mat", "por")) {
+  d <- load_data(s); a <- as.numeric(d$absences)
+  S <- list(n = length(a), mean = mean(a), var = var(a), zero_share = mean(a == 0), median = median(a),
+            q90 = unname(quantile(a, .9)), max = max(a), frac_ge10 = mean(a >= THR), n_ge10 = sum(a >= THR),
+            odd_even_share = sum(a %% 2 == 0 & a > 0) / sum(a > 0))
+  S$corr_abs_G3 <- cor(a, d$G3); S$spearman_abs_G3 <- cor(a, d$G3, method = "spearman")
+  bins <- function(dd) dd %>% mutate(bin = cut(absences, c(-1, 0, 2, 5, 10, 1000))) %>%
+    group_by(bin) %>% summarise(mean = round(mean(G3), 2), count = n(), .groups = "drop")
+  S$mean_G3_by_abs_bin <- bins(d); S$mean_G3_by_abs_bin_excl0 <- bins(d[d$G3 > 0, ])
+  S$n_abs0_G3zero <- sum(d$absences == 0 & d$G3 == 0); S$n_G3zero <- sum(d$G3 == 0)
+  desc[[s]] <- as_tibble(c(list(subject = s), S[!sapply(S, is.data.frame)]))
+  
+  for (tag in c("ng", "wg")) {
+    extra <- if (tag == "ng") character() else c("G1", "G2")
+    dm <- design(d, extra, drop = "absences"); X <- dm$X; ti <- term_idx(X, dm$terms)
+    regs[[paste(s, tag)]] <- reg_cv(X, a, ti, R = 3, seed = 40) %>% mutate(subject = s, features = tag)
+    
+    sdx <- col_sd0(X); f <- ols_fit(X, log1p(a))
+    e1 <- fit_method(X, log1p(a), "enet_1se", ti, seed = 3)
+    em <- fit_method(X, log1p(a), "enet_min", ti, seed = 3)
+    pf <- poisson_fit(X, a, 3)
+    coefs[[paste(s, tag, "a")]] <- tibble(var = colnames(X), subject = s, features = tag,
+                                          ols_log1p_b = f$b[-1], ols_p = f$p[-1], enet1se_std = e1$b * sdx, enetmin_std = em$b * sdx,
+                                          poisson_logRR_per_SD = pf$coef, poisson_RR_per_SD = exp(pf$coef))
+    summary_all[[s]] <- S
+    summary_all[[s]][[paste0("ols_log1p_r2_", tag)]] <- f$r2
+    summary_all[[s]][[paste0("ols_log1p_adjr2_", tag)]] <- f$adj_r2
+    mu_hat <- pf$predict(X)
+    summary_all[[s]][[paste0("poisson_dispersion_", tag)]] <- sum((a - mu_hat)^2 / mu_hat) / (length(a) - ncol(X) - 1)
+    summary_all[[s]][[paste0("poisson_alpha_", tag)]] <- pf$alpha
+    
+    yb <- as.integer(a >= THR)
+    for (kind in c("logit", "tree")) {
+      ce <- clf_eval(X, yb, kind, R = 3, K = 5, seed = 50)
+      clfs[[paste(s, tag, kind)]] <- ce$tab %>%
+        mutate(subject = s, features = tag, mean_selected_cost = ce$w_mean, ratio = ce$ratio)
+    }
+    # full-data WRTI cost curve + final logit
+    wr <- wrti_select(X, yb, "logit", sum(yb == 0) / sum(yb == 1), seed = 7, return_curve = TRUE)
+    curves[[paste(s, tag)]] <- tibble(subject = s, features = tag, cost = wr$curve[, 1],
+                                      sens = wr$curve[, 2], spec = wr$curve[, 3], product = wr$curve[, 4])
+    zz <- stdz(X)
+    lg  <- fit_clf("logit", zz$tr, yb, wr$w); lg0 <- fit_clf("logit", zz$tr, yb, 1)
+    summary_all[[s]][[paste0("wrti_cost_full_", tag)]] <- wr$w
+    coefs[[paste(s, tag, "b")]] <- tibble(var = colnames(X), subject = s, features = tag,
+                                          logit_wrti_OR_per_SD = exp(lg$coef), logit_base_OR_per_SD = exp(lg0$coef))
+    message(s, " ", tag, " done")
+  }
+}
+write_csv(bind_rows(regs),   file.path(OUT, "q2_reg_cv.csv"))
+write_csv(bind_rows(clfs),   file.path(OUT, "q2_clf_cv.csv"))
+write_csv(bind_rows(coefs),  file.path(OUT, "q2_coefs.csv"))
+write_csv(bind_rows(curves), file.path(OUT, "q2_wrti_curve.csv"))
+write_csv(bind_rows(desc),   file.path(OUT, "q2_desc.csv"))
+write_json(summary_all, file.path(OUT, "q2_summary.json"), auto_unbox = TRUE, pretty = TRUE, digits = NA)
+message("Q2 DONE")
+# q3.R -(study time non-linearity)
+set.seed(11)
+HRS <- c(`1` = 1.0, `2` = 3.5, `3` = 7.5, `4` = 12.0)   # midpoints of <2h, 2-5h, 5-10h, >10h per week
+BANDS <- c("Fail (<10)", "Mid (10-13)", "High (>=14)")
+
+# X: matrix/vector of extra columns (NULL allowed); returns rss, #params incl. intercept
+fit_rss <- function(X, y) {
+  X1 <- cbind(rep(1, length(y)), X); fit <- lm.fit(X1, y)
+  list(rss = sum(fit$residuals^2), p = ncol(X1))
+}
+ftest <- function(r0, r1, n) {
+  F <- ((r0$rss - r1$rss) / (r1$p - r0$p)) / (r1$rss / (n - r1$p))
+  c(F = F, p = pf(F, r1$p - r0$p, n - r1$p, lower.tail = FALSE))
+}
+ic <- function(rss, k, n) c(AIC = n * log(rss / n) + 2 * k, BIC = n * log(rss / n) + log(n) * k)
+
+summary_all <- list(); lv_rows <- list(); mod_rows <- list(); adj_rows <- list(); lift_rows <- list(); trend_rows <- list()
+for (s in c("mat", "por")) {
+  d <- load_data(s); y <- as.numeric(d$G3); n <- length(y); st <- d$studytime
+  S <- list(n_by_level = as.list(table(st)))
+  
+  # ---- descriptive: means with bootstrap CI ----
+  for (lv in 1:4) {
+    m <- st == lv; v <- y[m]
+    bs <- replicate(2000, mean(sample(v, length(v), replace = TRUE)))
+    lv_rows[[length(lv_rows) + 1]] <- tibble(subject = s, level = lv, n = sum(m),
+                                             mean_G1 = mean(d$G1[m]), mean_G2 = mean(d$G2[m]), mean_G3 = mean(v), sd = sd(v),
+                                             lo = quantile(bs, .025, names = FALSE), hi = quantile(bs, .975, names = FALSE),
+                                             pct_fail = mean(v < 10) * 100, mean_G3_nozero = mean(y[m & y > 0]), n_zero = sum(v == 0))
+  }
+  kt <- kruskal.test(y ~ factor(st)); S$kruskal <- list(statistic = unname(kt$statistic), p = kt$p.value)
+  sp <- suppressWarnings(cor.test(st, y, method = "spearman", exact = FALSE))
+  S$spearman_studytime_G3 <- list(rho = unname(sp$estimate), p = sp$p.value)
+  
+  # ---- lift P(band | studytime) / P(band) ----
+  bd <- ifelse(y < 10, 1L, ifelse(y < 14, 2L, 3L)); h <- tabulate(bd, 3) / n
+  for (lv in 1:4) {
+    m <- st == lv; f <- tabulate(bd[m], 3) / sum(m)
+    row <- tibble(subject = s, level = lv, n = sum(m))
+    for (i in 1:3) row[[paste0("P(", BANDS[i], ")")]] <- f[i]
+    for (i in 1:3) row[[paste0("L(", BANDS[i], ")")]] <- f[i] / h[i]
+    lift_rows[[length(lift_rows) + 1]] <- row
+  }
+  
+  # ---- model comparison: unadjusted and adjusted ----
+  Xc <- design(d, drop = "studytime")$X
+  Xg <- design(d, drop = "studytime", extra = "G1")$X
+  covsets <- list("unadjusted" = matrix(0, n, 0), "adjusted (30 covariates)" = Xc, "adjusted + G1 (prior grade)" = Xg)
+  D <- cbind(as.numeric(st == 2), as.numeric(st == 3), as.numeric(st == 4))
+  stn <- as.numeric(st); hrs <- unname(HRS[as.character(st)])
+  reps <- list("linear (level)" = stn, "quadratic (level)" = cbind(stn, stn^2),
+               "cubic (level)" = cbind(stn, stn^2, stn^3), "categorical (3 dummies)" = D,
+               "linear (hours)" = hrs, "log(hours)" = log(hrs), "none" = NULL)
+  pairs <- list(c("none","linear (level)"), c("linear (level)","quadratic (level)"),
+                c("linear (level)","categorical (3 dummies)"), c("none","categorical (3 dummies)"),
+                c("quadratic (level)","categorical (3 dummies)"), c("linear (hours)","categorical (3 dummies)"),
+                c("log(hours)","categorical (3 dummies)"))
+  for (cname in names(covsets)) {
+    cov <- covsets[[cname]]
+    res <- lapply(reps, function(v) fit_rss(cbind(cov, v), y))
+    for (mname in names(res)) {
+      r_ <- res[[mname]]; ii <- ic(r_$rss, r_$p, n)
+      mod_rows[[length(mod_rows) + 1]] <- tibble(subject = s, adj = cname, model = mname, rss = r_$rss,
+                                                 k = r_$p, AIC = ii[["AIC"]], BIC = ii[["BIC"]], r2_gain_vs_none = 1 - r_$rss / res$none$rss)
+    }
+    for (pr in pairs) {
+      ft <- ftest(res[[pr[1]]], res[[pr[2]]], n)
+      trend_rows[[length(trend_rows) + 1]] <- tibble(subject = s, adj = cname, null = pr[1], alt = pr[2], F = ft[["F"]], p = ft[["p"]])
+    }
+    f <- ols_fit(cbind(cov, D), y); nb <- length(f$b)
+    for (j in 1:3) {
+      i <- nb - 3 + j
+      adj_rows[[length(adj_rows) + 1]] <- tibble(subject = s, adj = cname, contrast = paste0("level ", j + 1, " vs 1"),
+                                                 diff = f$b[i], se = f$se[i], p = f$p[i])
+    }
+    lin <- ols_fit(cbind(cov, stn), y); nl <- length(lin$b)
+    adj_rows[[length(adj_rows) + 1]] <- tibble(subject = s, adj = cname, contrast = "linear slope per level",
+                                               diff = lin$b[nl], se = lin$se[nl], p = lin$p[nl])
+  }
+  
+  # ---- g-computation adjusted means with bootstrap CI ----
+  gcomp <- function(idx, cov) {
+    Xb1 <- cbind(1, cov, D)[idx, , drop = FALSE]; yy <- y[idx]; nc <- ncol(Xb1)
+    b <- lm.fit(Xb1, yy)$coefficients; b[is.na(b)] <- 0
+    sapply(1:4, function(l) {
+      Xs <- Xb1; Xs[, (nc - 2):nc] <- 0
+      if (l > 1) Xs[, nc + l - 4] <- 1
+      mean(Xs %*% b)
+    })
+  }
+  for (nm in c("adjusted (30 covariates)", "adjusted + G1 (prior grade)")) {
+    cov <- covsets[[nm]]
+    est <- gcomp(seq_len(n), cov)
+    bs <- t(replicate(500, gcomp(sample.int(n, n, replace = TRUE), cov)))
+    for (i in 1:4)
+      adj_rows[[length(adj_rows) + 1]] <- tibble(subject = s, adj = nm, contrast = paste0("adj mean level ", i),
+                                                 diff = est[i], se = sd(bs[, i]), p = NA_real_,
+                                                 lo = quantile(bs[, i], .025, names = FALSE), hi = quantile(bs[, i], .975, names = FALSE))
+  }
+  
+  # excluding dropouts
+  keep <- y > 0
+  S$nozero_means <- sapply(1:4, function(l) mean(y[keep & st == l]))
+  r0 <- fit_rss(NULL, y[keep]); rl <- fit_rss(stn[keep], y[keep]); rc <- fit_rss(D[keep, ], y[keep])
+  S$nozero_F_lin <- ftest(r0, rl, sum(keep)); S$nozero_F_nonlin <- ftest(rl, rc, sum(keep))
+  summary_all[[s]] <- S
+}
+write_csv(bind_rows(lv_rows),    file.path(OUT, "q3_levels.csv"))
+write_csv(bind_rows(mod_rows),   file.path(OUT, "q3_models.csv"))
+write_csv(bind_rows(trend_rows), file.path(OUT, "q3_ftests.csv"))
+write_csv(bind_rows(adj_rows),   file.path(OUT, "q3_adjusted.csv"))
+write_csv(bind_rows(lift_rows),  file.path(OUT, "q3_lift.csv"))
+write_json(summary_all, file.path(OUT, "q3_summary.json"), auto_unbox = TRUE, pretty = TRUE, digits = NA)
+message("Q3 DONE")
+# q3.R  (study time non-linearity)
+set.seed(11)
+HRS <- c(`1` = 1.0, `2` = 3.5, `3` = 7.5, `4` = 12.0)   # midpoints of <2h, 2-5h, 5-10h, >10h per week
+BANDS <- c("Fail (<10)", "Mid (10-13)", "High (>=14)")
+
+# X: matrix/vector of extra columns (NULL allowed); returns rss, #params incl. intercept
+fit_rss <- function(X, y) {
+  X1 <- cbind(rep(1, length(y)), X); fit <- lm.fit(X1, y)
+  list(rss = sum(fit$residuals^2), p = ncol(X1))
+}
+ftest <- function(r0, r1, n) {
+  F <- ((r0$rss - r1$rss) / (r1$p - r0$p)) / (r1$rss / (n - r1$p))
+  c(F = F, p = pf(F, r1$p - r0$p, n - r1$p, lower.tail = FALSE))
+}
+ic <- function(rss, k, n) c(AIC = n * log(rss / n) + 2 * k, BIC = n * log(rss / n) + log(n) * k)
+
+summary_all <- list(); lv_rows <- list(); mod_rows <- list(); adj_rows <- list(); lift_rows <- list(); trend_rows <- list()
+for (s in c("mat", "por")) {
+  d <- load_data(s); y <- as.numeric(d$G3); n <- length(y); st <- d$studytime
+  S <- list(n_by_level = as.list(table(st)))
+  
+  # ---- descriptive: means with bootstrap CI ----
+  for (lv in 1:4) {
+    m <- st == lv; v <- y[m]
+    bs <- replicate(2000, mean(sample(v, length(v), replace = TRUE)))
+    lv_rows[[length(lv_rows) + 1]] <- tibble(subject = s, level = lv, n = sum(m),
+                                             mean_G1 = mean(d$G1[m]), mean_G2 = mean(d$G2[m]), mean_G3 = mean(v), sd = sd(v),
+                                             lo = quantile(bs, .025, names = FALSE), hi = quantile(bs, .975, names = FALSE),
+                                             pct_fail = mean(v < 10) * 100, mean_G3_nozero = mean(y[m & y > 0]), n_zero = sum(v == 0))
+  }
+  kt <- kruskal.test(y ~ factor(st)); S$kruskal <- list(statistic = unname(kt$statistic), p = kt$p.value)
+  sp <- suppressWarnings(cor.test(st, y, method = "spearman", exact = FALSE))
+  S$spearman_studytime_G3 <- list(rho = unname(sp$estimate), p = sp$p.value)
+  
+  # ---- lift P(band | studytime) / P(band) ----
+  bd <- ifelse(y < 10, 1L, ifelse(y < 14, 2L, 3L)); h <- tabulate(bd, 3) / n
+  for (lv in 1:4) {
+    m <- st == lv; f <- tabulate(bd[m], 3) / sum(m)
+    row <- tibble(subject = s, level = lv, n = sum(m))
+    for (i in 1:3) row[[paste0("P(", BANDS[i], ")")]] <- f[i]
+    for (i in 1:3) row[[paste0("L(", BANDS[i], ")")]] <- f[i] / h[i]
+    lift_rows[[length(lift_rows) + 1]] <- row
+  }
+  
+  # ---- model comparison: unadjusted and adjusted ----
+  Xc <- design(d, drop = "studytime")$X
+  Xg <- design(d, drop = "studytime", extra = "G1")$X
+  covsets <- list("unadjusted" = matrix(0, n, 0), "adjusted (30 covariates)" = Xc, "adjusted + G1 (prior grade)" = Xg)
+  D <- cbind(as.numeric(st == 2), as.numeric(st == 3), as.numeric(st == 4))
+  stn <- as.numeric(st); hrs <- unname(HRS[as.character(st)])
+  reps <- list("linear (level)" = stn, "quadratic (level)" = cbind(stn, stn^2),
+               "cubic (level)" = cbind(stn, stn^2, stn^3), "categorical (3 dummies)" = D,
+               "linear (hours)" = hrs, "log(hours)" = log(hrs), "none" = NULL)
+  pairs <- list(c("none","linear (level)"), c("linear (level)","quadratic (level)"),
+                c("linear (level)","categorical (3 dummies)"), c("none","categorical (3 dummies)"),
+                c("quadratic (level)","categorical (3 dummies)"), c("linear (hours)","categorical (3 dummies)"),
+                c("log(hours)","categorical (3 dummies)"))
+  for (cname in names(covsets)) {
+    cov <- covsets[[cname]]
+    res <- lapply(reps, function(v) fit_rss(cbind(cov, v), y))
+    for (mname in names(res)) {
+      r_ <- res[[mname]]; ii <- ic(r_$rss, r_$p, n)
+      mod_rows[[length(mod_rows) + 1]] <- tibble(subject = s, adj = cname, model = mname, rss = r_$rss,
+                                                 k = r_$p, AIC = ii[["AIC"]], BIC = ii[["BIC"]], r2_gain_vs_none = 1 - r_$rss / res$none$rss)
+    }
+    for (pr in pairs) {
+      ft <- ftest(res[[pr[1]]], res[[pr[2]]], n)
+      trend_rows[[length(trend_rows) + 1]] <- tibble(subject = s, adj = cname, null = pr[1], alt = pr[2], F = ft[["F"]], p = ft[["p"]])
+    }
+    f <- ols_fit(cbind(cov, D), y); nb <- length(f$b)
+    for (j in 1:3) {
+      i <- nb - 3 + j
+      adj_rows[[length(adj_rows) + 1]] <- tibble(subject = s, adj = cname, contrast = paste0("level ", j + 1, " vs 1"),
+                                                 diff = f$b[i], se = f$se[i], p = f$p[i])
+    }
+    lin <- ols_fit(cbind(cov, stn), y); nl <- length(lin$b)
+    adj_rows[[length(adj_rows) + 1]] <- tibble(subject = s, adj = cname, contrast = "linear slope per level",
+                                               diff = lin$b[nl], se = lin$se[nl], p = lin$p[nl])
+  }
+  
+  # ---- g-computation adjusted means with bootstrap CI ----
+  gcomp <- function(idx, cov) {
+    Xb1 <- cbind(1, cov, D)[idx, , drop = FALSE]; yy <- y[idx]; nc <- ncol(Xb1)
+    b <- lm.fit(Xb1, yy)$coefficients; b[is.na(b)] <- 0
+    sapply(1:4, function(l) {
+      Xs <- Xb1; Xs[, (nc - 2):nc] <- 0
+      if (l > 1) Xs[, nc + l - 4] <- 1
+      mean(Xs %*% b)
+    })
+  }
+  for (nm in c("adjusted (30 covariates)", "adjusted + G1 (prior grade)")) {
+    cov <- covsets[[nm]]
+    est <- gcomp(seq_len(n), cov)
+    bs <- t(replicate(500, gcomp(sample.int(n, n, replace = TRUE), cov)))
+    for (i in 1:4)
+      adj_rows[[length(adj_rows) + 1]] <- tibble(subject = s, adj = nm, contrast = paste0("adj mean level ", i),
+                                                 diff = est[i], se = sd(bs[, i]), p = NA_real_,
+                                                 lo = quantile(bs[, i], .025, names = FALSE), hi = quantile(bs[, i], .975, names = FALSE))
+  }
+  
+  # excluding dropouts
+  keep <- y > 0
+  S$nozero_means <- sapply(1:4, function(l) mean(y[keep & st == l]))
+  r0 <- fit_rss(NULL, y[keep]); rl <- fit_rss(stn[keep], y[keep]); rc <- fit_rss(D[keep, ], y[keep])
+  S$nozero_F_lin <- ftest(r0, rl, sum(keep)); S$nozero_F_nonlin <- ftest(rl, rc, sum(keep))
+  summary_all[[s]] <- S
+}
+write_csv(bind_rows(lv_rows),    file.path(OUT, "q3_levels.csv"))
+write_csv(bind_rows(mod_rows),   file.path(OUT, "q3_models.csv"))
+write_csv(bind_rows(trend_rows), file.path(OUT, "q3_ftests.csv"))
+write_csv(bind_rows(adj_rows),   file.path(OUT, "q3_adjusted.csv"))
+write_csv(bind_rows(lift_rows),  file.path(OUT, "q3_lift.csv"))
+write_json(summary_all, file.path(OUT, "q3_summary.json"), auto_unbox = TRUE, pretty = TRUE, digits = NA)
+message("Q3 DONE")
+# figs.R - (ggplot2 + patchwork).
+library(patchwork)
+FIG <- "figs"; dir.create(FIG, showWarnings = FALSE)
+CL <- c(mat = "#C0504D", por = "#2E75B6")
+theme_set(theme_classic(base_size = 9))
+rd <- function(f) read_csv(file.path(OUT, f), show_col_types = FALSE)
+
+NICE <- c(school_MS = "School: MS (vs GP)", sex_M = "Male", address_Rural = "Rural address", famsize_GT3 = "Family size >3",
+          Pstatus_Apart = "Parents apart", Medu = "Mother's education", Fedu = "Father's education", traveltime = "Travel time",
+          studytime = "Weekly study time", failures = "Past class failures", schoolsup = "Extra school support",
+          famsup = "Family educ. support", paid = "Paid extra classes", activities = "Extra-curricular", nursery = "Attended nursery",
+          higher = "Wants higher education", internet = "Internet at home", romantic = "In relationship", famrel = "Family relations",
+          freetime = "Free time", goout = "Going out", Dalc = "Weekday alcohol", Walc = "Weekend alcohol", health = "Health status",
+          absences = "Absences", age = "Age", G1 = "G1", G2 = "G2")
+nice <- function(v) vapply(v, function(x) {
+  if (x %in% names(NICE)) return(NICE[[x]])
+  x <- gsub("_", ": ", x); x <- sub("Mjob", "Mother's job", x); x <- sub("Fjob", "Father's job", x)
+  x <- sub("reason", "School reason", x); sub("guardian", "Guardian", x)
+}, character(1), USE.NAMES = FALSE)
+
+# ---------- Fig 1: factor effects ----------
+fig1 <- function(s) {
+  t <- rd(sprintf("q1_ols_%s_ng.csv", s)); X <- design(load_data(s))$X; sdv <- col_sd0(X)
+  en <- read.csv(file.path(OUT, sprintf("q1_coefs_%s_ng.csv", s)), row.names = 1, check.names = FALSE)
+  t <- t %>% mutate(lo = std_b - 1.96 * se * sdv, hi = std_b + 1.96 * se * sdv, enet = en$enet_min,
+                    sig = p < .05, lab = nice(var)) %>%
+    arrange(desc(abs(std_b))) %>% head(14) %>% mutate(lab = factor(lab, levels = rev(lab)))
+  ggplot(t, aes(y = lab)) +
+    geom_vline(xintercept = 0, linewidth = .3) +
+    geom_linerange(aes(xmin = lo, xmax = hi, colour = sig), linewidth = 1) +
+    geom_point(aes(x = std_b, colour = sig)) +
+    geom_point(aes(x = enet), shape = 18, size = 2.2, colour = "black") +
+    scale_colour_manual(values = c(`TRUE` = CL[[s]], `FALSE` = "#AAAAAA"), guide = "none") +
+    labs(title = sprintf("%s (n=%d)", NAMES[[s]], nrow(load_data(s))), y = NULL,
+         x = "Effect on G3 per 1 SD of predictor (grade points)",
+         subtitle = "dots/lines: OLS 95% CI (coloured if p<.05); black diamonds: elastic net (CV-min)")
+}
+p <- (fig1("mat") | fig1("por")) + plot_annotation(title = "Q1a. Factors associated with final grade G3 (previous grades excluded)")
+ggsave(file.path(FIG, "fig1_factors_G3.png"), p, width = 11, height = 5.6, dpi = 150)
+
+# ---------- Fig 2: Shapley decomposition ----------
+sh <- bind_rows(rd("q1_shapley_por.csv") %>% mutate(subject = "Portuguese"),
+                rd("q1_shapley_mat.csv") %>% mutate(subject = "Mathematics")) %>%
+  mutate(block = factor(block, levels = unique(block)), subject = factor(subject, levels = c("Portuguese", "Mathematics")))
+tot <- sh %>% group_by(subject) %>% summarise(r2 = sum(shapley_r2), .groups = "drop")
+p <- ggplot(sh, aes(shapley_r2, subject, fill = block)) +
+  geom_col(colour = "white", width = .7) +
+  geom_text(aes(label = ifelse(shapley_r2 > .02, sprintf("%.2f", shapley_r2), "")),
+            position = position_stack(vjust = .5), size = 3) +
+  geom_text(data = tot, aes(x = r2 + .01, y = subject, label = sprintf("R²=%.2f", r2)), inherit.aes = FALSE, hjust = 0) +
+  scale_fill_manual(values = c("#A9C4E4", "#7FA7D6", "#4F81BD", "#E6A19F", "#C0504D")) +
+  coord_cartesian(xlim = c(0, 1)) + labs(x = "Share of R² (Shapley/LMG decomposition)", y = NULL, fill = NULL) +
+  theme(legend.position = "top")
+ggsave(file.path(FIG, "fig2_variance_decomposition.png"), p, width = 8, height = 2.8, dpi = 150)
+
+# ---------- Fig 3: local lift ----------
+L <- rd("lift_local.csv") %>% rename(Lfail = `L(Fail (<10))`)
+fig3 <- function(s) {
+  t <- L %>% filter(subject == s, !feature %in% c("G1", "G2"), n >= 25) %>%
+    mutate(lab = paste0(nice(feature), " = ", value, " (n=", n, ")"))
+  t <- bind_rows(t %>% arrange(desc(Lfail)) %>% head(8), t %>% arrange(Lfail) %>% head(6)) %>%
+    distinct(lab, .keep_all = TRUE) %>% arrange(Lfail) %>% mutate(lab = factor(lab, levels = lab))
+  ggplot(t, aes(y = lab)) +
+    geom_segment(aes(x = 1, xend = Lfail, yend = lab, colour = Lfail > 1), linewidth = 4) +
+    geom_vline(xintercept = 1) +
+    scale_colour_manual(values = c(`TRUE` = "#C0504D", `FALSE` = "#4F81BD"), guide = "none") +
+    labs(title = NAMES[[s]], x = "Lift  P(G3<10 | x) / P(G3<10)", y = NULL) + theme(axis.text.y = element_text(size = 7))
+}
+p <- (fig3("mat") | fig3("por")) + plot_annotation(title = "Q1b. Local lift of failing (G3<10)")
+ggsave(file.path(FIG, "fig3_local_lift_fail.png"), p, width = 11, height = 5.2, dpi = 150)
+
+# ---------- Fig 4: study time ----------
+lv <- rd("q3_levels.csv"); ad <- rd("q3_adjusted.csv")
+un <- lv %>% transmute(subject, level, est = mean_G3, lo, hi, series = "Unadjusted mean")
+aj <- ad %>% filter(grepl("^adj mean", contrast), adj != "unadjusted") %>%
+  transmute(subject, level = as.integer(sub(".* ", "", contrast)), est = diff, lo, hi,
+            series = sub("^adjusted", "Adjusted", adj))
+dat <- bind_rows(un, aj) %>% mutate(subject = NAMES[subject])
+p <- ggplot(dat, aes(level, est, colour = series, shape = series)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(.35), size = .3) +
+  geom_line(position = position_dodge(.35), linewidth = .3) +
+  scale_x_continuous(breaks = 1:4, labels = c("<2h", "2-5h", "5-10h", ">10h")) +
+  facet_wrap(~subject) + labs(x = "Weekly study time", y = "Mean G3", colour = NULL, shape = NULL,
+                              title = "Q3. Study time vs final grade (bootstrap 95% CI)") + theme(legend.position = "bottom")
+ggsave(file.path(FIG, "fig4_studytime.png"), p, width = 10, height = 4.2, dpi = 150)
+
+# ---------- Fig 5: absences ----------
+ab <- bind_rows(lapply(c("mat", "por"), function(s) tibble(subject = s, a = pmin(load_data(s)$absences, 30))))
+labs_ <- sapply(c("mat", "por"), function(s) { a <- load_data(s)$absences
+sprintf("%s (mean %.1f, var %.0f)", NAMES[[s]], mean(a), var(a)) })
+pA <- ggplot(ab, aes(a, fill = subject)) +
+  geom_histogram(breaks = seq(0, 32, 2), alpha = .6, position = "identity") + scale_y_log10() +
+  scale_fill_manual(values = CL, labels = labs_) + labs(x = "Absences (clipped at 30)", y = "Students (log scale)", fill = NULL) +
+  theme(legend.position = "bottom")
+cv <- rd("q2_wrti_curve.csv") %>% filter(features == "ng")
+pk <- cv %>% group_by(subject) %>% slice_max(product, n = 1, with_ties = FALSE)
+pB <- ggplot(cv, aes(cost, product, colour = subject)) + geom_line() + geom_point(data = pk, size = 2) +
+  scale_colour_manual(values = CL, labels = NAMES) +
+  labs(x = "Cost of missing a frequent absentee", y = "TPR(minority) × TPR(majority)", colour = NULL,
+       title = "WRTI cost search (logit, 10-fold CV)") + theme(legend.position = "bottom")
+cl <- rd("q2_clf_cv.csv") %>% filter(kind == "logit", features == "ng") %>%
+  mutate(strategy = factor(strategy, levels = c("base", "inverse_prior", "WRTI"), labels = c("No weights", "Inverse prior", "WRTI")))
+pC <- ggplot(cl, aes(strategy, gmean, fill = subject)) + geom_col(position = position_dodge(.7), width = .65) +
+  scale_fill_manual(values = CL, labels = NAMES) + labs(x = NULL, y = "G-mean (CV)", fill = NULL,
+                                                        title = "Detecting frequent absentees (≥10)") + theme(legend.position = "bottom")
+p <- (pA | pB | pC) + plot_annotation(title = "Q2. Absences: heavy-tailed counts and class-reweighted prediction")
+ggsave(file.path(FIG, "fig5_absences.png"), p, width = 12, height = 3.9, dpi = 150)
+
+# ---------- Fig 6: k-means ----------
+P <- rd("q4_kmeans_profiles.csv")
+BEH <- c("studytime","failures","freetime","goout","Dalc","Walc","health","absences")
+BL <- c("study","failures","free time","go out","Dalc","Walc","health","absences")
+fig6 <- function(s) {
+  t <- P %>% filter(subject == s); d <- load_data(s)
+  long <- t %>% mutate(row = sprintf("C%d: n=%d, G3=%.1f,\nfail=%.0f%%", cluster, n, G3, pct_fail)) %>%
+    select(row, all_of(BEH)) %>% pivot_longer(-row, names_to = "var", values_to = "val") %>%
+    mutate(z = (val - sapply(var, function(v) mean(d[[v]]))) / sapply(var, function(v) sd(d[[v]])),
+           var = factor(var, levels = BEH, labels = BL), row = factor(row, levels = rev(unique(row))))
+  ggplot(long, aes(var, row, fill = pmax(pmin(z, 1.5), -1.5))) + geom_tile() +
+    geom_text(aes(label = sprintf("%.1f", val)), size = 3) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-1.5, 1.5), guide = "none") +
+    labs(title = NAMES[[s]], x = NULL, y = NULL) + theme(axis.text.x = element_text(angle = 30, hjust = 1), axis.line = element_blank())
+}
+p <- (fig6("mat") | fig6("por")) + plot_annotation(title = "Behavioural clusters (K-means, K=3): cluster means (colour = SD from overall mean)")
+ggsave(file.path(FIG, "fig6_kmeans.png"), p, width = 11, height = 3.6, dpi = 150)
+
+# ---------- Fig 7: comparison ----------
+cc <- rd("q4_coef_compare.csv")
+KEYS <- c("school","sex","age","address","famsize","Pstatus","Medu","Fedu","Mjob","Fjob","reason","nursery","internet")
+m <- merge(load_data("mat"), load_data("por"), by = KEYS, suffixes = c("_m", "_p")) %>%
+  group_by(across(all_of(KEYS))) %>% filter(n() == 1) %>% ungroup()
+lim <- max(abs(c(cc$stdb_mat, cc$stdb_por))) * 1.1
+pA <- ggplot(cc, aes(stdb_mat, stdb_por)) + geom_hline(yintercept = 0, linewidth = .3) + geom_vline(xintercept = 0, linewidth = .3) +
+  geom_abline(linetype = "dotted") + geom_point(colour = "#777777") +
+  geom_text(data = filter(cc, p_mat < .05 | p_por < .05), aes(label = nice(var)), size = 2.5, hjust = -0.05, vjust = -0.4) +
+  coord_equal(xlim = c(-lim, lim), ylim = c(-lim, lim)) +
+  labs(x = "Mathematics: effect per SD", y = "Portuguese: effect per SD", title = "OLS effects on G3 (labelled: p<.05 in either)")
+pB <- ggplot(m, aes(G3_m, G3_p)) + geom_jitter(width = .25, height = .25, alpha = .5, size = 1, colour = "#555555") +
+  geom_abline(linetype = "dotted") + geom_vline(xintercept = 9.5, colour = "#C0504D", linewidth = .3) +
+  geom_hline(yintercept = 9.5, colour = "#C0504D", linewidth = .3) +
+  labs(x = "G3 Mathematics", y = "G3 Portuguese", title = sprintf("Same students in both courses (n=%d)", nrow(m)))
+p <- (pA | pB) + plot_annotation(title = "Q4. Mathematics vs Portuguese")
+ggsave(file.path(FIG, "fig7_comparison.png"), p, width = 10.5, height = 4.6, dpi = 150)
+message("FIGS DONE")
